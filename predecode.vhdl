@@ -317,6 +317,10 @@ architecture behaviour of predecoder is
         2#0_11011_10101#  =>  INSN_ldcix,
         2#0_00001_10101#  =>  INSN_ldux,
         2#0_00000_10101#  =>  INSN_ldx,
+
+	2#0_00011_00111#  =>  INSN_lvx,  -- load vector 
+	2#0_00111_00111#  =>  INSN_stvx, -- store vector 
+
         2#0_10010_10111#  =>  INSN_lfdx,
         2#0_10011_10111#  =>  INSN_lfdux,
         2#0_11010_10111#  =>  INSN_lfiwax,

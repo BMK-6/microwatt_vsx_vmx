@@ -14,6 +14,8 @@ entity core is
 	DISABLE_FLATTEN : boolean := false;
         EX1_BYPASS : boolean := true;
         HAS_FPU : boolean := true;
+    	HAS_VEC : boolean := true;   
+        HAS_VSX : boolean := true;
         HAS_BTC : boolean := true;
 	ALT_RESET_ADDRESS : std_ulogic_vector(63 downto 0) := (others => '0');
         LOG_LENGTH : natural := 512;
@@ -283,6 +285,8 @@ begin
     decode1_0: entity work.decode1
         generic map(
             HAS_FPU => HAS_FPU,
+	    HAS_VEC => HAS_VEC,  
+            HAS_VSX => HAS_VSX,
             LOG_LENGTH => LOG_LENGTH
             )
         port map (
@@ -305,6 +309,8 @@ begin
         generic map (
             EX1_BYPASS => EX1_BYPASS,
             HAS_FPU => HAS_FPU,
+	    HAS_VEC => HAS_VEC,  
+            HAS_VSX => HAS_VSX,
             LOG_LENGTH => LOG_LENGTH
             )
         port map (
@@ -337,6 +343,8 @@ begin
         generic map (
             SIM => SIM,
             HAS_FPU => HAS_FPU,
+	    HAS_VEC => HAS_VEC,  
+            HAS_VSX => HAS_VSX,
             LOG_LENGTH => LOG_LENGTH
             )
         port map (
@@ -377,6 +385,8 @@ begin
             NCPUS => NCPUS,
             EX1_BYPASS => EX1_BYPASS,
             HAS_FPU => HAS_FPU,
+	    HAS_VEC => HAS_VEC,  
+            HAS_VSX => HAS_VSX,
             LOG_LENGTH => LOG_LENGTH
             )
         port map (
@@ -441,6 +451,8 @@ begin
     loadstore1_0: entity work.loadstore1
         generic map (
             HAS_FPU => HAS_FPU,
+	    HAS_VEC => HAS_VEC,
+	    HAS_VSX => HAS_VSX,
             LOG_LENGTH => LOG_LENGTH
             )
         port map (
@@ -471,6 +483,7 @@ begin
             d_out => mmu_to_dcache,
             d_in => dcache_to_mmu,
             i_out => mmu_to_itlb
+
             );
 
     dcache_0: entity work.dcache
@@ -499,6 +512,11 @@ begin
             );
 
     writeback_0: entity work.writeback
+        generic map (
+		HAS_FPU => HAS_FPU,
+		HAS_VEC => HAS_VEC,  
+            	HAS_VSX => HAS_VSX
+		)
         port map (
             clk => clk,
             rst => rst_wback,

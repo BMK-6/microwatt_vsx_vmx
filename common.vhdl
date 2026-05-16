@@ -17,6 +17,9 @@ package common is
     constant MSR_PR  : integer := (63 - 49);    -- PRoblem state
     constant MSR_FP  : integer := (63 - 50);    -- Floating Point available
     constant MSR_FE0 : integer := (63 - 52);    -- Floating Exception mode
+-- 4.2.1 Machine State Register (page no 1080)    
+    constant MSR_VEC : integer := (63 - 38);    -- VMX/AltiVec available(Power ISA 3.1 MSR[25])
+    constant MSR_VSX : integer := (63 - 40);    -- VSX available (Power ISA 3.1 MSR[23])
     constant MSR_SE  : integer := (63 - 53);    -- Single-step bit of TE field
     constant MSR_BE  : integer := (63 - 54);    -- Branch trace bit of TE field
     constant MSR_FE1 : integer := (63 - 55);    -- Floating Exception mode
@@ -122,21 +125,32 @@ package common is
 
     -- GPR indices in the register file (GPR only)
     subtype gpr_index_t is std_ulogic_vector(4 downto 0);
-
-    -- Extended GPR index (can hold a GPR or a FPR)
-    subtype gspr_index_t is std_ulogic_vector(5 downto 0);
+     
+    -- 7-bit register address index:
+    -- [6]     : Bank selector (0 = GPR bank, 1 = VSR bank)
+    -- [5]   : Register selector within the bank (values 0:63)
+    -- Bits [4:0] of the register address come directly from the instruction
+    
+    subtype gspr_index_t is std_ulogic_vector(6 downto 0);
 
     -- FPR indices
     subtype fpr_index_t is std_ulogic_vector(4 downto 0);
 
-    -- FPRs are stored in the register file, using GSPR
-    -- numbers from 32 to 63.
-    --
+     -- VPR indices
+    subtype vpr_index_t is std_ulogic_vector(4 downto 0);
 
+    -- FPRs are stored in the register file using indices 0:31.
+    -- These entries are shared with the VSX register space.
+
+    -- VPRs are stored in the register file using indices 32:63.
+    -- These entries are also shared with the VSX register space.
+
+   
     -- Indices conversion functions
     function gspr_to_gpr(i: gspr_index_t) return gpr_index_t;
     function gpr_to_gspr(i: gpr_index_t) return gspr_index_t;
-    function fpr_to_gspr(f: fpr_index_t) return gspr_index_t;
+    function vsr_to_gspr(f: fpr_index_t) return gspr_index_t;
+    function vr_to_gspr(v: vpr_index_t) return gspr_index_t;
 
     -- The XER is split: the common bits (CA, OV, SO, OV32 and CA32) are
     -- in the CR file as a kind of CR extension (with a separate write
@@ -418,6 +432,7 @@ package common is
         read_1_enable : std_ulogic;
         read_2_enable : std_ulogic;
         read_3_enable : std_ulogic;
+	fac : facility_t;  -- Indicates which execution facility is accessing the register file
     end record;
 
     type bypass_data_t is record
@@ -449,6 +464,10 @@ package common is
 	read_data1: std_ulogic_vector(63 downto 0);
 	read_data2: std_ulogic_vector(63 downto 0);
 	read_data3: std_ulogic_vector(63 downto 0);
+	-- Upper 64-bit portion of vector register read data
+	read_data1_hi : std_ulogic_vector(63 downto 0);
+	read_data2_hi : std_ulogic_vector(63 downto 0);
+	read_data3_hi : std_ulogic_vector(63 downto 0);
         reg_valid1: std_ulogic;
         reg_valid2: std_ulogic;
         reg_valid3: std_ulogic;
@@ -512,6 +531,7 @@ package common is
 	 is_32bit => '0', is_signed => '0', xerc => xerc_init, reserve => '0', br_pred => '0',
          byte_reverse => '0', sign_extend => '0', update => '0', nia => (others => '0'),
          read_data1 => (others => '0'), read_data2 => (others => '0'), read_data3 => (others => '0'),
+	 read_data1_hi => (others => '0'), read_data2_hi => (others => '0'), read_data3_hi => (others => '0'),
          reg_valid1 => '0', reg_valid2 => '0', reg_valid3 => '0',
          cr => (others => '0'), insn => (others => '0'), data_len => (others => '0'),
          result_sel => ADD, sub_select => "000",
@@ -611,12 +631,17 @@ package common is
 	read1_enable : std_ulogic;
 	read2_enable : std_ulogic;
 	read3_enable : std_ulogic;
+	fac : facility_t;  -- Indicates which execution facility is accessing the register file
     end record;
 
     type RegisterFileToDecode2Type is record
         read1_data : std_ulogic_vector(63 downto 0);
         read2_data : std_ulogic_vector(63 downto 0);
         read3_data : std_ulogic_vector(63 downto 0);
+	-- Upper 64-bit portion of vector register read data
+	read1_data_hi : std_ulogic_vector(63 downto 0);
+	read2_data_hi : std_ulogic_vector(63 downto 0);
+	read3_data_hi : std_ulogic_vector(63 downto 0);
     end record;
 
     type Decode2ToCrFileType is record
@@ -636,6 +661,7 @@ package common is
 	addr1 : std_ulogic_vector(63 downto 0);
 	addr2 : std_ulogic_vector(63 downto 0);
 	data : std_ulogic_vector(63 downto 0);		-- data to write, unused for read
+	data_hi : std_ulogic_vector(63 downto 0);  -- Upper 64-bit half of vector register data used for vector store operations
 	write_reg : gspr_index_t;
 	length : std_ulogic_vector(3 downto 0);
         ci : std_ulogic;                                -- cache-inhibited load/store
@@ -657,6 +683,7 @@ package common is
         msr : std_ulogic_vector(63 downto 0);
         hashkey : std_ulogic_vector(63 downto 0);
         hash_enable : std_ulogic;
+	is_VEC : std_ulogic;  -- Indicates whether the load/store instruction is a vector (VSX) operation
     end record;
     constant Execute1ToLoadstore1Init : Execute1ToLoadstore1Type :=
         (valid => '0', op => OP_ILLEGAL, ci => '0', byte_reverse => '0',
@@ -665,11 +692,11 @@ package common is
          insn => (others => '0'),
          instr_tag => instr_tag_init,
          addr1 => (others => '0'), addr2 => (others => '0'), data => (others => '0'),
-         write_reg => (others => '0'),
+         data_hi => (others => '0'), write_reg => (others => '0'),
          length => (others => '0'),
          mode_32bit => '0', is_32bit => '0', prefixed => '0',
          repeat => '0', second => '0', e2stall => '0',
-         msr => (others => '0'), hashkey => (others => '0'), hash_enable => '0');
+	 msr => (others => '0'), hashkey => (others => '0'), hash_enable => '0', is_VEC=>'0');
 
     type Loadstore1ToExecute1Type is record
         busy : std_ulogic;
@@ -776,6 +803,13 @@ package common is
 	write_enable: std_ulogic;
 	write_reg : gspr_index_t;
 	write_data : std_ulogic_vector(63 downto 0);
+	-- Vector load/write-back control fields:
+	-- write_data_hi : second 64-bit word of lvx/vector load
+	-- is_VEC        : indicates vector load (distinguishes from FP load in WB stage)
+	-- second        : indicates second beat/cycle of multi-cycle operation
+	write_data_hi : std_ulogic_vector(63 downto 0);
+	is_VEC        : std_ulogic;
+	second        : std_ulogic;
 	xerc : xer_common_t;
         rc : std_ulogic;
         store_done : std_ulogic;
@@ -785,9 +819,9 @@ package common is
     end record;
     constant Loadstore1ToWritebackInit : Loadstore1ToWritebackType :=
         (valid => '0', instr_tag => instr_tag_init, write_enable => '0',
-         write_reg => (others => '0'), write_data => (others => '0'),
+         write_reg => (others => '0'), write_data => (others => '0'), write_data_hi => (others => '0'),
          xerc => xerc_init, rc => '0', store_done => '0',
-         interrupt => '0', intr_vec => 0,
+	 interrupt => '0', intr_vec => 0,is_VEC=>'0', second=>'0',
          srr1 => (others => '0'));
 
     type Loadstore1EventType is record
@@ -804,6 +838,8 @@ package common is
 	write_enable : std_ulogic;
 	write_reg: gspr_index_t;
 	write_data: std_ulogic_vector(63 downto 0);
+	-- Upper 64-bit portion of vector write data
+	write_data_hi : std_ulogic_vector(63 downto 0);
 	write_cr_enable : std_ulogic;
 	write_cr_mask : std_ulogic_vector(7 downto 0);
 	write_cr_data : std_ulogic_vector(31 downto 0);
@@ -827,6 +863,7 @@ package common is
          write_enable => '0', write_cr_enable => '0',
          write_xerc_enable => '0', xerc => xerc_init,
          write_data => (others => '0'), write_cr_mask => (others => '0'),
+	 write_data_hi =>(others=>'0'),
          write_cr_data => (others => '0'), write_reg => (others => '0'),
          interrupt => '0', alt_intr => '0', hv_intr => '0', is_scv => '0', intr_vec => 0,
          redirect => '0', redir_mode => "0000",
@@ -929,10 +966,13 @@ package common is
     type WritebackToRegisterFileType is record
 	write_reg : gspr_index_t;
 	write_data : std_ulogic_vector(63 downto 0);
+	-- Upper 64-bit portion of vector write data
+	write_data_hi : std_ulogic_vector(63 downto 0);
 	write_enable : std_ulogic;
+	is_VEC         : std_ulogic; -- Indicates that this writeback is for a vector instruction
     end record;
     constant WritebackToRegisterFileInit : WritebackToRegisterFileType :=
-        (write_enable => '0', write_data => (others => '0'), others => (others => '0'));
+    (write_enable => '0',is_VEC=>'0', write_data => (others => '0'), write_data_hi => (others => '0'), others => (others => '0'));
 
     type WritebackToCrFileType is record
 	write_cr_enable : std_ulogic;
@@ -974,12 +1014,17 @@ package body common is
 
     function gpr_to_gspr(i: gpr_index_t) return gspr_index_t is
     begin
-	return "0" & i;
+	return "00" & i;
     end;
 
-    function fpr_to_gspr(f: fpr_index_t) return gspr_index_t is
+    function vsr_to_gspr(f: fpr_index_t) return gspr_index_t is
     begin
-        return "1" & f;
+        return "10" & f;
+    end;
+    
+    function vr_to_gspr(v: vpr_index_t) return gspr_index_t is
+    begin
+        return "11" & v;
     end;
 
     function tag_match(tag1 : instr_tag_t; tag2 : instr_tag_t) return boolean is

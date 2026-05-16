@@ -10,6 +10,8 @@ use work.insn_helpers.all;
 entity decode1 is
     generic (
         HAS_FPU : boolean := true;
+        HAS_VEC : boolean := true;   
+        HAS_VSX : boolean := true;
         -- Non-zero to enable log data collection
         LOG_LENGTH : natural := 0
         );
@@ -396,6 +398,10 @@ architecture behaviour of decode1 is
         INSN_xor         =>  (ALU,  NONE, OP_COMPUTE,   NONE,       RB,  NONE,        RS,   RA,   LOG, "001", '0', '0', '0', '0', ZERO, '0', NONE, '0', '0', '0', '0', '0', '0', RC,   '0', '0', '0', NONE),
         INSN_xori        =>  (ALU,  NONE, OP_COMPUTE,   NONE,       IMM, CONST_UI,    RS,   RA,   LOG, "001", '0', '0', '0', '0', ZERO, '0', NONE, '0', '0', '0', '0', '0', '0', NONE, '0', '0', '0', NONE),
         INSN_xoris       =>  (ALU,  NONE, OP_COMPUTE,   NONE,       IMM, CONST_UI_HI, RS,   RA,   LOG, "001", '0', '0', '0', '0', ZERO, '0', NONE, '0', '0', '0', '0', '0', '0', NONE, '0', '0', '0', NONE),
+	INSN_xxlor       =>  (ALU,  VSX,  OP_COMPUTE,   NONE,       FRB,  NONE,       FRS,  FRT,  LOG, "000", '0', '0', '1', '1', ZERO, '0', NONE, '0', '0', '0', '0', '0', '1', RC,   '0', '0', '0', NONE),
+	INSN_lvx         =>  (LDST, VMX, OP_LOAD,       RA_OR_ZERO, RB,   NONE,       NONE, VRT,  ADD, "000", '0', '0', '0', '0', ZERO, '0', is8B, '0', '0', '0', '0', '0', '0', NONE, '0', '0', '0', DRTP),
+	INSN_stvx        =>  (LDST, VMX, OP_STORE,      RA_OR_ZERO, RB,   NONE,       VRS,  NONE, ADD, "000", '0', '0', '0', '0', ZERO, '0', is8B, '0', '0', '0', '0', '0', '0', NONE, '0', '0', '0', DRSP),
+
 
         others           =>  (ALU,  NONE, OP_ILLEGAL,   NONE,       IMM, NONE,        NONE, NONE, ADD, "000", '0', '0', '0', '0', ZERO, '0', NONE, '0', '0', '0', '0', '0', '0', NONE, '0', '0', '0', NONE)
         );
@@ -695,34 +701,71 @@ begin
         end if;
         bv.predict := v.br_pred and f_in.valid and not flush_in and not busy_out and not f_in.next_predicted;
 
-        -- Work out GPR/FPR read addresses
+         -- Work out GPR/FPR/VSR read addresses
         -- Note that for prefixed instructions we are working this out based
         -- only on the suffix.
         if double = '0' then
             maybe_rb := '0';
-            vr.reg_1_addr := '0' & insn_ra(f_in.insn);
-            vr.reg_2_addr := '0' & insn_rb(f_in.insn);
-            vr.reg_3_addr := '0' & insn_rs(f_in.insn);
+            vr.reg_1_addr := "00" & insn_ra(f_in.insn);
+            vr.reg_2_addr := "00" & insn_rb(f_in.insn);
+            vr.reg_3_addr := "00" & insn_rs(f_in.insn);
             if icode >= INSN_first_rb then
                 maybe_rb := '1';
-                if icode < INSN_first_frs then
+                if icode < INSN_first_vmx then
+                    -- GPR / integer instructions (no FPR, no VPR)
                     if icode >= INSN_first_rc then
-                        vr.reg_3_addr := '0' & insn_rcreg(f_in.insn);
+                        -- RC field is a GPR source
+                        vr.reg_3_addr := "00" & insn_rcreg(f_in.insn);
                     end if;
-                else
-                    -- access FRS operand
-                    vr.reg_3_addr(5) := '1';
+
+                elsif icode < INSN_first_vmx_store then
+                    -- VMX load instructions (e.g. lvx):
+                    --   RA (or 0) + RB → effective address (both GPRs)
+                    --   VRT destination is handled by decode_output_reg in decode2
+                    --   No VRS source — reg_3 is not meaningful
+                    vr.reg_1_addr := "00" & insn_ra(f_in.insn);
+                    vr.reg_2_addr := "00" & insn_rb(f_in.insn);
+           
+
+                elsif icode < INSN_first_frs then
+                    -- VMX store instructions (e.g. stvx):
+                    --   RA (or 0) + RB → effective address (both GPRs)
+                    --   VS field selects VPR source (bank "11")
+                    vr.reg_1_addr := "00" & insn_ra(f_in.insn);
+                    vr.reg_2_addr := "00" & insn_rb(f_in.insn);
+                    vr.reg_3_addr := "11" & insn_rs(f_in.insn);
+
+                elsif icode < INSN_first_vsx then
+                  -- Floating-point instructions
+                    -- FRS operand in reg_3 (bank "10")
+                    vr.reg_3_addr(6 downto 5) := "10";
                     if icode >= INSN_first_frab then
-                        -- access FRA and/or FRB operands
-                        vr.reg_1_addr(5) := '1';
-                        vr.reg_2_addr(5) := '1';
+                        -- FRA and FRB operands (bank "10")
+                        vr.reg_1_addr(6 downto 5) := "10";
+                        vr.reg_2_addr(6 downto 5) := "10";
                     end if;
                     if icode >= INSN_first_frabc then
-                        -- access FRC operand
-                        vr.reg_3_addr := '1' & insn_rcreg(f_in.insn);
+                        -- FRC operand replaces RC-as-GPR (bank "10")
+                        vr.reg_3_addr := "10" & insn_rcreg(f_in.insn);
+                    end if;
+
+                else
+                    -- VSX instructions
+                    -- For the initial xxlor stub the instruction ROM declares
+                    -- FRB/FRS/FRT which resolve to bank "10" VSR[0..31].
+                    -- Future full VSX will need the T-bit (insn bit 0) to
+                    -- select bank "10" vs "11" for each operand.
+                    -- For now mirror the FP-register prefix so xxlor works
+                    -- correctly for VSR[0..31] (= FPR-overlapping half).
+                    vr.reg_3_addr(6 downto 5) := "10";  -- XS / XC
+                    vr.reg_1_addr(6 downto 5) := "10";  -- XA
+                    vr.reg_2_addr(6 downto 5) := "10";  -- XB
+                    -- XC field (insn_rcreg) for 3-operand VSX
+                    if icode >= INSN_first_frabc then
+                        vr.reg_3_addr := "10" & insn_rcreg(f_in.insn);
                     end if;
                 end if;
-            end if;
+	    end if;
             -- See if this is an instruction where repeat_t = DRSP and we need
             -- to read RS|1 followed by RS, i.e. stq or stqcx. in LE mode
             -- (note we don't have access to the decode for the current instruction)
@@ -743,14 +786,19 @@ begin
             -- For pstq, and for stq and stqcx in BE mode,
             -- we need to read register RS|1 in the cycle after we read RS;
             -- stq and stqcx in LE mode read RS.
-            if decode.repeat = DRSP then
+                     if decode.repeat = DRSP and (decode.facility/=VMX and decode.facility/=VSX) then
                 vr.reg_3_addr(0) := r.prefixed or f_in.big_endian;
             end if;
         end if;
 
+
         v.reg_a := vr.reg_1_addr;
         v.reg_b := vr.reg_2_addr;
         v.reg_c := vr.reg_3_addr;
+	if (HAS_VEC or HAS_VSX or HAS_FPU) then
+		vr.fac := decode.facility;  -- Forward the execution facility type to the register file
+	end if;
+
 
         -- Update registers
         rin <= v;

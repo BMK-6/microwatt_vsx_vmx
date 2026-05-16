@@ -14,6 +14,9 @@ use work.helpers.all;
 entity loadstore1 is
     generic (
         HAS_FPU : boolean := true;
+    	HAS_VEC : boolean := true;   
+        HAS_VSX : boolean := true;
+
         -- Non-zero to enable log data collection
         LOG_LENGTH : natural := 0
         );
@@ -109,11 +112,13 @@ architecture behave of loadstore1 is
         incomplete   : std_ulogic;
         ea_valid     : std_ulogic;
         hash_addr    : std_ulogic_vector(63 downto 0);
+	is_VEC  : std_ulogic;
+	second  : std_ulogic;
     end record;
     constant request_init : request_t := (addr => (others => '0'),
                                           byte_sel => x"00", second_bytes => x"00",
                                           store_data => (others => '0'), instr_tag => instr_tag_init,
-                                          write_reg => 6x"00", length => x"0",
+                                          write_reg => 7x"00", length => x"0",
                                           elt_length => x"0", brev_mask => "000",
                                           xerc => xerc_init,
                                           sprsel => "000", ric => "00",
@@ -173,6 +178,7 @@ architecture behave of loadstore1 is
         dawrx        : dawrx_array_t;
         dawr_uplim   : dawr_array_t;
         dawr_upd     : std_ulogic;
+	vec_lo_data  : std_ulogic_vector(63 downto 0);  -- buffered beat-1 word for lvx
     end record;
 
     signal req_in   : request_t;
@@ -572,6 +578,9 @@ begin
     begin
         v := request_init;
         sprn := l_in.insn(15 downto 11) & l_in.insn(20 downto 16);
+	-- pass VSX metadata through pipeline registers
+	v.is_VEC  := l_in.is_VEC;
+	v.second  := l_in.second;
 
         v.valid := l_in.valid;
         v.instr_tag := l_in.instr_tag;
@@ -592,7 +601,7 @@ begin
         v.ric := l_in.insn(19 downto 18);
         if sprn(8 downto 7) = "01" then
             -- debug registers DAWR[X][01]
-            v.sprsel := "1" & sprn(3) & sprn(0);
+            v.sprsel := '1' & sprn(3) & sprn(0);
         elsif sprn(1) = '1' then
             -- DSISR and DAR
             v.sprsel := "01" & sprn(0);
@@ -605,14 +614,25 @@ begin
         if l_in.hash = '1' then
         end if;
         lsu_sum := std_ulogic_vector(unsigned(l_in.addr1) + unsigned(l_in.addr2));
-
+	-- store data mux (second discriminates lo vs hi)
         if HAS_FPU and l_in.is_32bit = '1' then
             v.store_data := x"00000000" & store_sp_data;
+	elsif l_in.is_VEC = '1' and l_in.second = '1' then
+    	    v.store_data := l_in.data_hi;
         else
             v.store_data := l_in.data;
         end if;
+	
+	addr := lsu_sum;
+	-- ISA: lvx/stvx EA = EA & 0xFFFF_FFFF_FFFF_FFF0 (bottom 4 bits zeroed)
+	-- Apply on first cycle only - addr0 is saved after this, so second cycle
+	-- addr = addr0 + 8 is automatically correct
 
-        addr := lsu_sum;
+	if l_in.is_VEC = '1' and l_in.second = '0' then
+    		addr(3 downto 0) := "0000";
+	end if;
+
+
         if l_in.second = '1' then
             -- for an update-form load, use the previous address
             -- as the value to write back to RA.
@@ -898,22 +918,26 @@ begin
         else
             sprsel := "0" & dbg_spr_addr;
         end if;
-        case sprsel is
-            when "100" =>
-                sprval := r3.dawr(0) & "000";
-            when "101" =>
-                sprval := r3.dawr(1) & "000";
-            when "110" =>
-                sprval := 48x"0" & r3.dawrx(0);
-            when "111" =>
-                sprval := 48x"0" & r3.dawrx(1);
-            when "010" =>
-                sprval := x"00000000" & r3.dsisr;
-            when "011" =>
-                sprval := r3.dar;
-            when others =>
-                sprval := m_in.sprval;  -- MMU regs
-        end case;
+        if sprsel(2) = '1' then
+            sprval := m_in.sprval;  -- MMU regs
+        else
+            case sprsel(2 downto 0) is
+                when "100" =>
+                    sprval := r3.dawr(0) & "000";
+                when "101" =>
+                    sprval := r3.dawr(1) & "000";
+                when "110" =>
+                    sprval := 48x"0" & r3.dawrx(0);
+                when "111" =>
+                    sprval := 48x"0" & r3.dawrx(1);
+                when "010" =>
+                    sprval := x"00000000" & r3.dsisr;
+                when "011" =>
+                    sprval := r3.dar;
+                when others =>
+                    sprval := (others => '0');
+            end case;
+        end if;
         if dbg_spr_req = '0' then
             v.dbg_spr_ack := '0';
         elsif dbg_spr_rd = '1' and r2.dbg_spr_ack = '0' then
@@ -995,6 +1019,7 @@ begin
             v.busy := '1';
         end if;
 
+
         r2in <= v;
 
         -- SPR values for core_debug
@@ -1040,6 +1065,7 @@ begin
         v.complete := '0';
         v.srr1 := (others => '0');
         v.events := (others => '0');
+
 
         -- Evaluate DAWR upper limits after a clock edge
         v.dawr_upd := '0';
@@ -1178,7 +1204,9 @@ begin
                 do_update := r2.req.update and r2.req.store;
             end if;
         end if;
-        if d_in.error = '1' then
+
+
+          if d_in.error = '1' then
             if d_in.cache_paradox = '1' or d_in.reserve_nc = '1' or r2.req.dawr_intr = '1' then
                 -- signal an interrupt straight away
                 exception := '1';
@@ -1269,6 +1297,14 @@ begin
             -- load data
             write_data := data_trimmed;
         end case;
+	
+	 -- VMX load: override write_enable AFTER normal path
+        -- beat 1: suppress register write, buffer dcache word
+        -- beat 2: normal write_enable='1' already set above, no override needed
+        if r2.req.is_VEC = '1' and r2.req.second = '0' then
+            v.vec_lo_data := write_data;
+            write_enable  := '0';
+        end if;	
 
         -- Update outputs to dcache
         if r3.stage1_en = '1' then
@@ -1287,7 +1323,7 @@ begin
             d_out.addr <= stage1_req.addr;
             d_out.byte_sel <= stage1_req.byte_sel;
             d_out.virt_mode <= stage1_req.virt_mode;
-            d_out.priv_mode <= stage1_req.priv_mode;
+ 	    d_out.priv_mode <= stage1_req.priv_mode;
         else
             d_out.valid <= req;
             d_out.load <= r2.req.load;
@@ -1323,15 +1359,11 @@ begin
         m_out.tlbie <= r2.req.tlbie;
         m_out.ric <= r2.req.ric;
         m_out.mtspr <= mmu_mtspr;
+        m_out.sprnf <= r1.req.sprsel(0);
         m_out.sprnt <= r2.req.sprsel(0);
         m_out.addr <= r2.req.addr;
         m_out.slbia <= r2.req.is_slbia;
         m_out.rs <= r2.req.store_data;
-        if r1.req.valid = '1' and r1.req.read_spr = '1' then
-            m_out.sprnf <= r1.req.sprsel(0);
-        else
-            m_out.sprnf <= dbg_spr_addr(0);
-        end if;
 
         -- Update outputs to writeback
         l_out.valid <= complete;
@@ -1339,7 +1371,18 @@ begin
         l_out.write_enable <= write_enable or do_update;
         l_out.write_reg <= r2.req.write_reg;
         l_out.write_data <= write_data;
-        l_out.xerc <= r2.req.xerc;
+	l_out.write_data_hi <= (others => '0');  -- ADD: unconditional default
+        l_out.is_VEC        <= '0';              -- ADD: unconditional default
+        l_out.second        <= '0';              -- ADD: unconditional default
+	if r2.req.is_VEC = '1' then
+    		l_out.is_VEC  <= '1';
+    		l_out.second  <= r2.req.second;
+    	  if r2.req.second = '1' then
+         	l_out.write_data    <= r3.vec_lo_data;   -- buffered beat-1 word → lo lane
+        	l_out.write_data_hi <= write_data;        -- beat-2 dcache word → hi lane
+          end if;
+	end if;
+	l_out.xerc <= r2.req.xerc;
         l_out.rc <= r2.req.rc and complete;
         l_out.store_done <= d_in.store_done;
         l_out.interrupt <= r3.interrupt;

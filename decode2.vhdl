@@ -12,6 +12,8 @@ entity decode2 is
     generic (
         EX1_BYPASS : boolean := true;
         HAS_FPU : boolean := true;
+    	HAS_VEC      : boolean := true;   
+        HAS_VSX      : boolean := true; 
         -- Non-zero to enable log data collection
         LOG_LENGTH : natural := 0
         );
@@ -93,6 +95,8 @@ architecture behaviour of decode2 is
             return '0';
         elsif t = FRA then
             return '1';
+	elsif t = VRA then
+            return '1';
         else
             return '0';
         end if;
@@ -151,7 +155,7 @@ architecture behaviour of decode2 is
         return std_ulogic is
     begin
         case t is
-            when RB | FRB =>
+            when RB | FRB | VRB =>
                 return '1';
             when IMM =>
                 return '0';
@@ -162,7 +166,7 @@ architecture behaviour of decode2 is
         return std_ulogic is
     begin
         case t is
-            when RS | RCR | FRS | FRC =>
+            when RS | RCR | FRS | FRC | VRS =>
                 return '1';
             when NONE =>
                 return '0';
@@ -179,12 +183,18 @@ architecture behaviour of decode2 is
                 return ('1', gpr_to_gspr(insn_ra(insn_in)));
             when FRT =>
                 if HAS_FPU then
-                    return ('1', fpr_to_gspr(insn_frt(insn_in)));
+                    return ('1', vsr_to_gspr(insn_frt(insn_in)));
                 else
-                    return ('0', "000000");
+                    return ('0', "0000000");
+                end if;
+	     when VRT =>
+                if HAS_VSX or HAS_VEC then
+                    return ('1', vr_to_gspr(insn_vrt(insn_in)));
+                else
+                    return ('0', "0000000");
                 end if;
             when NONE =>
-                return ('0', "000000");
+                return ('0', "0000000");
         end case;
     end;
 
@@ -346,16 +356,23 @@ begin
                     -- update-form loads, 2nd instruction writes RA
                     dec_o.reg := dec_a.reg;
                 end if;
-            when DRSP =>
+             when DRSP =>
+		-- Note: vector insn uses same logical register across cycles,
+                -- so it is excluded here.
                 -- non-prefixed stq, stqcx do RS|1, RS in LE mode; others do RS, RS|1
                 if d_in.second = (d_in.big_endian or d_in.prefixed) then
-                    dec_c.reg(0) := '1';            -- do RS, RS|1
-                end if;
+        	      if d_in.decode.facility /= VMX and d_in.decode.facility /= VSX  then
+            		dec_c.reg(0) := '1';
+                      end if;
+		end if;
             when DRTP =>
                 -- non-prefixed lq, lqarx do RT|1, RT in LE mode; others do RT, RT|1
                 if d_in.second = (d_in.big_endian or d_in.prefixed) then
-                    dec_o.reg(0) := '1';
-                end if;
+                      -- lq/lqarx pattern: toggle to RT+1
+  		      if d_in.decode.facility /= VMX and d_in.decode.facility /= VSX  then
+            		dec_o.reg(0) := '1';
+        	      end if;
+		end if;
             when others =>
         end case;
         -- For the second instance of a doubled instruction, we ignore the RA
@@ -379,6 +396,7 @@ begin
         r_out.read1_enable <= dec_a.reg_valid;
         r_out.read2_enable <= dec_b.reg_valid;
         r_out.read3_enable <= dec_c.reg_valid;
+	r_out.fac          <= d_in.decode.facility; -- Indicates which execution facility is accessing the register file
 
     end process;
 
@@ -639,17 +657,19 @@ begin
 
             -- check for invalid forms that cause an illegal instruction interrupt
             -- Does RA = RT for a load quadword instr, or RB = RT for lqarx?
+            -- Does RA = RT for a load quadword instr, or RB = RT for lqarx?
             if d_in.decode.repeat = DRTP and
+	        (d_in.decode.facility /= VMX and d_in.decode.facility /= VSX)and  
                 (insn_ra(d_in.insn) = insn_rt(d_in.insn) or
                  (d_in.decode.reserve = '1' and insn_rb(d_in.insn) = insn_rt(d_in.insn))) then
                 v.e.illegal_form := '1';
             end if;
             -- Is RS/RT odd for a load/store quadword instruction?
-            if (d_in.decode.repeat = DRSP or d_in.decode.repeat = DRTP) and d_in.insn(21) = '1' then
+            if (d_in.decode.repeat = DRSP or d_in.decode.repeat = DRTP) and d_in.insn(21) = '1'
+	   	and  (d_in.decode.facility /= VMX and d_in.decode.facility /= VSX) then
                 v.e.illegal_form := '1';
             end if;
         end if;
-
         -- issue control
         control_valid_in <= valid_in;
         control_serialize <= v.sgl_pipe or v.prev_sgl;
@@ -682,6 +702,10 @@ begin
         elsif dc2.busy = '0' then
             if decoded_reg_a.reg_valid = '1' then
                 v.e.read_data1 := r_in.read1_data;
+		if ((d_in.decode.facility = VSX or d_in.decode.facility = VMX) and
+            	    (HAS_VSX or HAS_VEC)) then
+            		v.e.read_data1_hi := r_in.read1_data_hi;
+        	 end if;      
             else
                 v.e.read_data1 := decode_a_const(d_in.decode.input_reg_a, d_in.prefix, d_in.nia);
             end if;
@@ -693,6 +717,10 @@ begin
         elsif dc2.busy = '0' then
             if decoded_reg_b.reg_valid = '1' then
                 v.e.read_data2 := r_in.read2_data;
+		if ((d_in.decode.facility = VSX or d_in.decode.facility = VMX) and
+            	    (HAS_VSX or HAS_VEC)) then
+			v.e.read_data2_hi := r_in.read2_data_hi;
+		end if;
             else
                 v.e.read_data2 := decode_b_const(d_in.decode.const_sel, d_in.insn, d_in.prefix);
             end if;
@@ -704,6 +732,10 @@ begin
         elsif dc2.busy = '0' then
             if decoded_reg_c.reg_valid = '1' then
                 v.e.read_data3 := r_in.read3_data;
+		if ((d_in.decode.facility = VSX or d_in.decode.facility = VMX) and
+            	    (HAS_VSX or HAS_VEC)) then
+			v.e.read_data3_hi := r_in.read3_data_hi;
+		end if;
             else
                 v.e.read_data3 := (others => '0');
             end if;

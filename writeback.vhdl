@@ -7,6 +7,11 @@ use work.common.all;
 use work.crhelpers.all;
 
 entity writeback is
+	generic( HAS_FPU : boolean := true;
+    	     HAS_VEC : boolean := true;   
+             HAS_VSX : boolean := true
+
+    	  ); 
     port (
         clk          : in std_ulogic;
         rst          : in std_ulogic;
@@ -167,6 +172,9 @@ begin
                 w_out.write_reg <= l_in.write_reg;
                 w_out.write_data <= l_in.write_data;
                 w_out.write_enable <= '1';
+		w_out.write_data_hi <= l_in.write_data_hi;  -- upper 64-bit lane
+		w_out.is_VEC        <= l_in.is_VEC ;        -- mark as vector operation
+	
             end if;
 
             if l_in.rc = '1' then

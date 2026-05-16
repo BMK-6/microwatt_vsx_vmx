@@ -15,6 +15,8 @@ entity execute1 is
         SIM : boolean := false;
         EX1_BYPASS : boolean := true;
         HAS_FPU : boolean := true;
+    	HAS_VEC      : boolean := true;   
+        HAS_VSX      : boolean := true; 
         CPU_INDEX : natural;
         NCPUS : positive := 1;
         -- Non-zero to enable log data collection
@@ -211,6 +213,8 @@ architecture behaviour of execute1 is
     signal actions : actions_type;
 
     signal a_in, b_in, c_in : std_ulogic_vector(63 downto 0);
+    -- Upper 64-bit portions of vector operands used in vector instructions
+    signal a_in_hi, b_in_hi, c_in_hi : std_ulogic_vector(63 downto 0);
     signal cr_in : std_ulogic_vector(31 downto 0);
     signal xerc_in : xer_common_t;
 
@@ -638,6 +642,10 @@ begin
     a_in <= e_in.read_data1;
     b_in <= e_in.read_data2;
     c_in <= e_in.read_data3;
+    -- Capture upper 64-bit portions of vector instruction operands
+    a_in_hi <= e_in.read_data1_hi;
+    b_in_hi <= e_in.read_data2_hi;
+    c_in_hi <= e_in.read_data3_hi;
     cr_in <= e_in.cr;
 
     x_to_pmu.occur <= (instr_complete => wb_events.instr_complete,
@@ -1695,6 +1703,26 @@ begin
             if e_in.valid = '1' then
                 report "FP unavailable interrupt";
             end if;
+	 
+	--4.2.1 Machine State Register page no 1077
+	elsif e_in.fac = VMX and ex1.msr(MSR_VEC) = '0' and HAS_VEC then
+    		-- generate a Vector unavailable interrupt
+		v.exception := '1';
+		v.e.srr1(47-34)  := e_in.prefixed;
+    		v.e.intr_vec  := 16#F20#;   -- Vector Unavailable
+		 if e_in.valid = '1' then
+                	report "VMX unavailable interrupt";
+            end if;
+		
+
+    	elsif e_in.fac = VSX and ex1.msr(MSR_VSX) = '0' and HAS_VSX then
+    		--  generate a VSX unavailable interrupt
+		v.exception := '1';
+		v.e.srr1(47-34)  := e_in.prefixed;
+    		v.e.intr_vec := 16#F40#;   -- VSX Unavailable
+		 if e_in.valid = '1' then
+                	report "VSX unavailable interrupt";
+            	end if;
         end if;
 
         if e_in.unit = ALU then
@@ -1962,6 +1990,8 @@ begin
         lv.addr1 := a_in;
         lv.addr2 := b_in;
         lv.data := c_in;
+	-- Capture upper 64-bit operand for vector operation
+	lv.data_hi := c_in_hi;
         lv.write_reg := e_in.write_reg;
         lv.length := e_in.data_len;
         lv.byte_reverse := e_in.byte_reverse xnor ex1.msr(MSR_LE);
@@ -1990,7 +2020,10 @@ begin
         else
             lv.hash_enable := dex(DEXCR_NPHIE);
         end if;
-
+	-- Mark instruction as vector (VMX/VSX) if supported by the core
+	if (e_in.fac = VSX or e_in.fac = VMX) and (HAS_VSX or HAS_VEC) then
+    		lv.is_VEC := '1';
+	end if;
         -- Outputs to FPU
         fv.op := e_in.insn_type;
         fv.insn := e_in.insn;
@@ -2244,6 +2277,9 @@ begin
             ctrl_tmp.msr(MSR_FP) <= '0';
             ctrl_tmp.msr(MSR_FE0) <= '0';
             ctrl_tmp.msr(MSR_FE1) <= '0';
+	    -- Clear vector-related MSR bits on interrupt entry
+	    ctrl_tmp.msr(MSR_VEC) <= '0';
+	    ctrl_tmp.msr(MSR_VSX) <= '0';
             ctrl_tmp.msr(MSR_IR) <= interrupt_in.alt_int;
             ctrl_tmp.msr(MSR_DR) <= interrupt_in.alt_int;
             ctrl_tmp.msr(MSR_LE) <= '1';
