@@ -56,7 +56,7 @@ jobs:
     container: ghdl/vunit:llvm
     steps:
     - uses: actions/checkout@v2
-    - run: bash -c "make -j$(nproc) ${{ matrix.task }}"
+    - run: bash -c "if [[ '${{ matrix.task }}' == 'tests_console' ]]; then make -j1 ${{ matrix.task }}; else make -j$(nproc) ${{ matrix.task }}; fi"
 
   VUnit:
     needs: [build]
